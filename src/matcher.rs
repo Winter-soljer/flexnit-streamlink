@@ -26,6 +26,15 @@ pub struct Target {
     pub preferred_quality: Option<String>,
 }
 
+/// Chromium/WebView2 cannot decode these audio codecs — video plays but
+/// silent. Releases named with them rank below AAC/unknown audio.
+pub fn audio_compatible(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !["eac3", "ddp", "ac3", "dts", "truehd", "atmos"]
+        .iter()
+        .any(|t| lower.contains(t))
+}
+
 /// Detect a resolution label in a release name, if one is present.
 pub fn quality_of(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
@@ -411,6 +420,15 @@ mod tests {
         assert_eq!(quality_of("Film 720p"), Some("720p".into()));
         assert_eq!(quality_of("Film.4K.Remux"), Some("4k".into()));
         assert_eq!(quality_of("Film 1999"), None);
+    }
+
+    #[test]
+    fn audio_codec_compatibility_is_name_based() {
+        assert!(audio_compatible("Film.2024.1080p.WEBRip.x264.AAC5.1"));
+        assert!(audio_compatible("Film.2024.1080p.BluRay.x264"));
+        assert!(!audio_compatible("Film.2024.720p.WEBRip.EAC3"));
+        assert!(!audio_compatible("Film.2024.2160p.DDP5.1.Atmos"));
+        assert!(!audio_compatible("Film.2024.DTS-HD.MA"));
     }
 
     #[test]

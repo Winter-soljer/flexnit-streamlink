@@ -640,8 +640,14 @@ async fn resolve_playback(
                         _ => 0,
                     }
                 };
-                rank(&b.quality)
-                    .cmp(&rank(&a.quality))
+                let audio = |r: &Source| -> u8 {
+                    matcher::audio_compatible(&matcher::name_from_source_url(&r.source_url))
+                        .then_some(1)
+                        .unwrap_or(0)
+                };
+                audio(b)
+                    .cmp(&audio(a))
+                    .then(rank(&b.quality).cmp(&rank(&a.quality)))
                     .then(a.priority.cmp(&b.priority))
             });
             for row in existing {
@@ -692,6 +698,7 @@ async fn resolve_playback(
         preferred_quality: pref.clone(),
     };
     struct Ranked {
+        audio_ok: bool,
         infohash: String,
         source_url: String,
         quality: Option<String>,
@@ -714,6 +721,7 @@ async fn resolve_playback(
             },
         );
         ranked.push(Ranked {
+            audio_ok: matcher::audio_compatible(&c.name),
             quality: matcher::quality_of(&c.name),
             source_url: candidate_source_url(c, &infohash),
             infohash,
@@ -728,8 +736,9 @@ async fn resolve_playback(
                 _ => 0,
             }
         };
-        exact(&b.quality)
-            .cmp(&exact(&a.quality))
+        b.audio_ok
+            .cmp(&a.audio_ok)
+            .then(exact(&b.quality).cmp(&exact(&a.quality)))
             .then(b.matched.score.total_cmp(&a.matched.score))
             .then(b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
     });
