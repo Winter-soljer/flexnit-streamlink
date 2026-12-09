@@ -105,6 +105,8 @@ available at `POST /api/admin/import-seed`.
 | `GET` | `/api/tmdb/{id}` | TMDB metadata + approved sources, ordered by priority |
 | `GET` | `/api/tmdb/{id}/sources` | approved sources only |
 | `GET` | `/api/search?q=&media_type=&year=` | TMDB search (the ingestion seam) |
+| `POST` | `/api/resolve` | client-assisted resolve: existing approved source, else matcher auto-approve (strong + seeded) or pending; `preferred_quality` ranks resolutions |
+| `POST` | `/api/media/{key}/report` | user mismatch report: demotes the source to pending with the reason attached |
 | `GET` | `/api/admin/sources?status=` | every source, including pending/rejected |
 | `POST` | `/api/admin/sources` | import a candidate (defaults to `pending`) |
 | `GET` | `/api/admin/sources/{key}` | one source, including its magnet/`.torrent` URL |
@@ -162,6 +164,11 @@ searches The Pirate Bay and returns magnets with seeders/size/quality:
    page. The adapter parses the rows, follows up to five detail links
    concurrently, and extracts the magnet, name, size and seeders from each
    detail page. Cloudflare bot-check pages are detected and skipped.
+
+Datacenter egress (e.g. Render) gets `403` from ApiBay/Cloudflare, so on
+the hosted engine clients search the index themselves (Tauri `apibay_search`
+command) and hand candidates to `POST /api/resolve`; the hosted
+`/api/admin/candidates` remains for local/manual ingestion.
 
 Disable with `--no-resolver`. (`src/archive.rs` remains in-tree as the
 previous adapter; archive.org `.torrent`s are webseed-only and librqbit 9.1
