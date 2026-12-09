@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>flexnit engine</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --line: #262b36;
+    --text: #e7e9ee;
+    --dim: #8b93a7;
+    --accent: #6ee7b7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    padding: 18px 24px;
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header span { color: var(--dim); font-size: 12px; }
+  main { padding: 24px; max-width: 1100px; margin: 0 auto; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .meta { color: var(--dim); font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button {
+    background: #1f2430;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 7px 11px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { border-color: #3a4152; }
+  button.primary { background: var(--accent); color: #06251b; border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  video { width: 100%; border-radius: 8px; background: #000; margin-top: 4px; }
+  code { font: 12px/1.4 ui-monospace, "Cascadia Code", Consolas, monospace; color: var(--accent); }
+  .kv { display: grid; grid-template-columns: 92px 1fr; gap: 2px 10px; font-size: 12px; }
+  .kv div:nth-child(odd) { color: var(--dim); }
+  .bar { height: 3px; background: #202531; border-radius: 2px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  footer {
+    border-top: 1px solid var(--line);
+    margin-top: 28px;
+    padding: 14px 24px;
+    color: var(--dim);
+    font-size: 12px;
+    display: flex;
+    gap: 22px;
+    flex-wrap: wrap;
+  }
+  footer b { color: var(--text); font-weight: 600; }
+  .err { color: #fca5a5; font-size: 12px; }
+  a.dl {
+    display: inline-block;
+    background: #1f2430;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 7px 11px;
+    font-size: 13px;
+    text-decoration: none;
+  }
+  a.dl:hover { border-color: #3a4152; }
+</style>
+</head>
+<body>
+<header>
+  <h1>flexnit engine</h1>
+  <span id="health">connecting…</span>
+  <a href="/review" style="margin-left:auto;color:var(--dim);font-size:12px">review →</a>
+</header>
+
+<main>
+  <div class="grid" id="catalog"></div>
+</main>
+
+<footer>
+  <div>egress <b id="s-bytes">—</b></div>
+  <div>streams <b id="s-streams">—</b></div>
+  <div>cache <b id="s-cache">—</b></div>
+  <div>uptime <b id="s-uptime">—</b></div>
+</footer>
+
+<script>
+const params = new URLSearchParams(location.search);
+const apiKey = params.get("key") || "";
+
+function withKey(url) {
+  if (!apiKey) return url;
+  return url + (url.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(apiKey);
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (apiKey) headers["x-api-key"] = apiKey;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (!res.ok) {
+    let msg = res.status + " " + res.statusText;
+    try { const j = await res.json(); if (j.error) msg = j.error; } catch (_) {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+const fmtBytes = (n) => {
+  if (n == null) return "—";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = n, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(1) + " " + u[i];
+};
+
+const fmtTime = (s) => {
+  if (s == null) return "—";
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
+  return (h ? h + "h " : "") + m + "m " + sec + "s";
+};
+
+async function refreshStats() {
+  try {
+    const s = await api("/api/stats");
+    document.getElementById("s-bytes").textContent = s.bytes_streamed_human;
+    document.getElementById("s-streams").textContent = s.streams_started;
+    document.getElementById("s-cache").textContent = s.cache_bytes_human;
+    document.getElementById("s-uptime").textContent = fmtTime(s.uptime_secs);
+  } catch (e) { /* leave previous values */ }
+}
+
+function card(item) {
+  const el = document.createElement("div");
+  el.className = "card";
+  el.innerHTML = `
+    <h2>${item.title}${item.year ? " <span class='meta'>(" + item.year + ")</span>" : ""}</h2>
+    <div class="meta">${item.license || ""}${item.kind === "embed" ? " · embed fallback" : item.quality ? " · " + item.quality : ""}${item.tmdb_id ? " · TMDB " + item.tmdb_id : ""}</div>
+    <div class="bar"><i></i></div>
+    <div class="meta prog">not prepared</div>
+    <div class="row">
+      <button class="primary go">Prepare</button>
+      <button class="seek" disabled>Seek 70%</button>
+      <button class="drop" disabled>Drop</button>
+    </div>
+    <div class="details"></div>
+  `;
+
+  const go = el.querySelector(".go");
+  const seek = el.querySelector(".seek");
+  const drop = el.querySelector(".drop");
+  const bar = el.querySelector(".bar > i");
+  const prog = el.querySelector(".prog");
+  const details = el.querySelector(".details");
+  let video = null;
+
+  const renderStatus = (st) => {
+    if (!st) { prog.textContent = "not prepared"; bar.style.width = "0%"; return; }
+    bar.style.width = (st.progress * 100).toFixed(1) + "%";
+    const flag = st.playable ? "" : " · not playable";
+    prog.textContent = `${st.state} · ${(st.progress * 100).toFixed(1)}% · ${fmtBytes(st.downloaded_bytes)} / ${fmtBytes(st.file_len)} · ${st.peers} peers${flag}`;
+  };
+
+  go.onclick = async () => {
+    go.disabled = true;
+    go.textContent = "Preparing…";
+    details.innerHTML = "";
+    try {
+      const p = await api(`/api/media/${encodeURIComponent(item.media_key)}/prepare`, { method: "POST" });
+      details.innerHTML = `
+        <div class="kv">
+          <div>infohash</div><div><code>${p.manifest.info_hash}</code></div>
+          <div>file</div><div>${p.manifest.file_name}</div>
+          <div>size</div><div>${fmtBytes(p.manifest.file_len)}</div>
+          <div>type</div><div>${p.manifest.mime}</div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <a class="dl" href="${withKey(p.download_url)}" download>Download file</a>
+        </div>`;
+      if (!video) {
+        video = document.createElement("video");
+        video.controls = true;
+        video.preload = "metadata";
+        video.onerror = () => {
+          const code = video.error ? video.error.code : "?";
+          details.innerHTML += `<div class="err">stream unavailable (media error ${code}) — swarm may be dead</div>`;
+        };
+        el.appendChild(video);
+      }
+      video.src = withKey(p.stream_url);
+      seek.disabled = false;
+      drop.disabled = false;
+      renderStatus(p.engine_status);
+    } catch (e) {
+      details.innerHTML = `<div class="err">${e.message}</div>`;
+    } finally {
+      go.disabled = false;
+      go.textContent = "Prepared";
+    }
+  };
+
+  seek.onclick = () => {
+    if (!video || !video.duration || !isFinite(video.duration)) return;
+    video.currentTime = video.duration * 0.7;
+    video.play().catch(() => {});
+  };
+
+  drop.onclick = async () => {
+    try {
+      await api(`/api/media/${encodeURIComponent(item.media_key)}`, { method: "DELETE" });
+      if (video) { video.remove(); video = null; }
+      seek.disabled = true;
+      drop.disabled = true;
+      details.innerHTML = "";
+      renderStatus(null);
+      go.textContent = "Prepare";
+    } catch (e) { details.innerHTML = `<div class="err">${e.message}</div>`; }
+  };
+
+  const poll = async () => {
+    try {
+      const d = await api(`/api/media/${encodeURIComponent(item.media_key)}`);
+      renderStatus(d.engine_status);
+    } catch (_) {}
+  };
+  poll();
+  setInterval(poll, 3000);
+
+  return el;
+}
+
+async function boot() {
+  try {
+    const h = await api("/api/health");
+    document.getElementById("health").textContent = `v${h.engine} · ${h.active_media} active`;
+  } catch (e) {
+    document.getElementById("health").textContent = "unreachable: " + e.message;
+  }
+  try {
+    const items = await api("/api/media");
+    const root = document.getElementById("catalog");
+    root.innerHTML = "";
+    items.forEach((i) => root.appendChild(card(i)));
+  } catch (e) {
+    document.getElementById("catalog").innerHTML = `<div class="err">${e.message}</div>`;
+  }
+  refreshStats();
+  setInterval(refreshStats, 2000);
+}
+
+boot();
+</script>
+</body>
+</html>

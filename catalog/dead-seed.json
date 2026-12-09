@@ -1,0 +1,25 @@
+[
+  {
+    "media_key": "dead-stream",
+    "title": "Dead Stream (valid torrent, no swarm)",
+    "license": "test",
+    "source_url": "http://127.0.0.1:8099/dead.torrent",
+    "expected_infohash": "d18a51848c3e22d6ed7d05e03bd374a147a511a1",
+    "expected_size": 10485760,
+    "mime_hint": "video/mp4"
+  },
+  {
+    "media_key": "dead-magnet",
+    "title": "Dead Magnet (no peers, no trackers)",
+    "license": "test",
+    "source_url": "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&dn=dead"
+  },
+  {
+    "media_key": "cosmos-laundromat",
+    "title": "Cosmos Laundromat",
+    "year": 2015,
+    "license": "CC-BY 3.0 — Blender Foundation",
+    "source_url": "https://webtorrent.io/torrents/cosmos-laundromat.torrent",
+    "file_path_hint": "cosmos"
+  }
+]

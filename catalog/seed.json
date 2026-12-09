@@ -1,0 +1,40 @@
+[
+  {
+    "media_key": "sintel",
+    "title": "Sintel",
+    "year": 2010,
+    "license": "CC-BY 3.0 — Blender Foundation",
+    "source_url": "https://webtorrent.io/torrents/sintel.torrent",
+    "file_path_hint": "sintel.mp4"
+  },
+  {
+    "media_key": "big-buck-bunny",
+    "title": "Big Buck Bunny",
+    "year": 2008,
+    "license": "CC-BY 3.0 — Blender Foundation",
+    "source_url": "https://webtorrent.io/torrents/big-buck-bunny.torrent",
+    "file_path_hint": "bigbuckbunny"
+  },
+  {
+    "media_key": "tears-of-steel",
+    "title": "Tears of Steel",
+    "year": 2012,
+    "license": "CC-BY 3.0 — Blender Foundation",
+    "source_url": "https://webtorrent.io/torrents/tears-of-steel.torrent"
+  },
+  {
+    "media_key": "cosmos-laundromat",
+    "title": "Cosmos Laundromat",
+    "year": 2015,
+    "license": "CC-BY 3.0 — Blender Foundation",
+    "source_url": "https://webtorrent.io/torrents/cosmos-laundromat.torrent",
+    "file_path_hint": "cosmos"
+  },
+  {
+    "media_key": "bbb-archive",
+    "title": "Big Buck Bunny (Internet Archive mirror)",
+    "year": 2008,
+    "license": "CC-BY 3.0 — Blender Foundation",
+    "source_url": "https://archive.org/download/BigBuckBunny_124/BigBuckBunny_124_archive.torrent"
+  }
+]

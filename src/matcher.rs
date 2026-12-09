@@ -1,0 +1,362 @@
+//! Candidate scoring.
+//!
+//! The matcher answers one question: *does this release look like the TMDB
+//! title we asked for?* It is advisory. In Phase A nothing is auto-approved —
+//! the score and reasons are attached to a source row and a human decides in
+//! the review page. That keeps a wrong name match from silently entering the
+//! production catalog.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::selection::parse_episode;
+
+/// What TMDB says we are looking for.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub title: String,
+    pub year: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub runtime_secs: Option<i64>,
+}
+
+/// What a release name (or an admin import) claims to be.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub name: String,
+    pub year: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub runtime_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Match {
+    /// 0.0 – 1.0.
+    pub score: f32,
+    /// `"auto"` (strong), `"review"` (uncertain), `"reject"` (clearly wrong).
+    pub verdict: &'static str,
+    pub reasons: Vec<String>,
+}
+
+impl Match {
+    pub fn note(&self) -> String {
+        format!(
+            "{} ({:.0}%): {}",
+            self.verdict,
+            self.score * 100.0,
+            self.reasons.join("; ")
+        )
+    }
+}
+
+static YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:19|20)\d{2}").expect("valid year regex"));
+static EPISODE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3})$").expect("valid episode token regex")
+});
+
+const STOPWORDS: [&str; 7] = ["the", "a", "an", "of", "and", "or", "to"];
+const RELEASE_TAGS: [&str; 61] = [
+    "1080p", "720p", "2160p", "480p", "576p", "4k", "uhd", "bluray", "blu", "ray", "brrip",
+    "bdrip", "webrip", "webdl", "web", "dl", "hdrip", "dvdrip", "dvdscr", "hdtv", "pdtv", "x264",
+    "x265", "h264", "h265", "hevc", "avc", "aac", "ac3", "eac3", "dts", "ddp", "dd", "atmos",
+    "hdr", "hdr10", "10bit", "8bit", "remux", "proper", "repack", "extended", "unrated",
+    "director", "directors", "cut", "internal", "complete", "limited", "multi", "dual", "audio",
+    "subs", "sub", "srt", "mkv", "mp4", "avi", "mov", "torrent", "download",
+];
+
+fn normalized(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tokens(s: &str) -> Vec<String> {
+    normalized(s)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn title_tokens(name: &str, year: Option<i64>) -> BTreeSet<String> {
+    let year_token = year.map(|y| y.to_string());
+    tokens(name)
+        .into_iter()
+        .filter(|t| !STOPWORDS.contains(&t.as_str()))
+        .filter(|t| !RELEASE_TAGS.contains(&t.as_str()))
+        .filter(|t| !EPISODE_TOKEN.is_match(t))
+        .filter(|t| year_token.as_deref() != Some(t.as_str()))
+        .collect()
+}
+
+fn year_in_name(name: &str) -> Option<i64> {
+    YEAR.find(name).and_then(|m| m.as_str().parse().ok())
+}
+
+fn season_episode(name: &str, c: &Candidate) -> (Option<i64>, Option<i64>) {
+    let parsed = parse_episode(name);
+    (
+        c.season.or(parsed.map(|(s, _)| s)),
+        c.episode.or(parsed.map(|(_, e)| e)),
+    )
+}
+
+/// Score a candidate against TMDB metadata.
+pub fn score(target: &Target, candidate: &Candidate) -> Match {
+    let mut reasons = Vec::new();
+    let mut hard_mismatch = false;
+
+    // --- title -------------------------------------------------------------
+    let want = title_tokens(&target.title, None);
+    let got = title_tokens(&candidate.name, candidate.year.or(year_in_name(&candidate.name)));
+    let title_score = if want.is_empty() {
+        0.0
+    } else {
+        let matched = want.intersection(&got).count() as f32;
+        let recall = matched / want.len() as f32;
+        let precision = if got.is_empty() {
+            0.0
+        } else {
+            matched / got.len() as f32
+        };
+        let mut s = recall * 0.85 + precision * 0.15;
+        let target_norm = normalized(&target.title);
+        if !target_norm.is_empty() && normalized(&candidate.name).contains(&target_norm) {
+            s = s.max(0.97);
+        }
+        s
+    };
+    reasons.push(format!("title {:.0}%", title_score * 100.0));
+
+    let mut total = title_score * 0.65;
+    if title_score < 0.35 {
+        hard_mismatch = true;
+        reasons.push("title does not resemble TMDB title".to_string());
+    }
+
+    // --- year --------------------------------------------------------------
+    let cand_year = candidate.year.or(year_in_name(&candidate.name));
+    match (target.year, cand_year) {
+        (Some(want), Some(got)) if want == got => total += 0.2,
+        (Some(want), Some(got)) if (want - got).abs() == 1 => {
+            total += 0.08;
+            reasons.push(format!("year off by one ({got} vs {want})"));
+        }
+        (Some(want), Some(got)) => {
+            hard_mismatch = true;
+            reasons.push(format!("year mismatch ({got} vs {want})"));
+        }
+        (Some(want), None) => {
+            total += 0.04;
+            reasons.push(format!("year not in name (want {want})"));
+        }
+        (None, _) => total += 0.08,
+    }
+
+    // --- TV identity -------------------------------------------------------
+    if let Some(want_season) = target.season {
+        let (got_season, got_episode) = season_episode(&candidate.name, candidate);
+        match got_season {
+            Some(got) if got == want_season => total += 0.05,
+            Some(got) => {
+                hard_mismatch = true;
+                reasons.push(format!("season mismatch (S{got:02} vs S{want_season:02})"));
+            }
+            None => reasons.push(format!("season not in name (want S{want_season:02})")),
+        }
+
+        if let Some(want_episode) = target.episode {
+            match got_episode {
+                Some(got) if got == want_episode => total += 0.22,
+                Some(got) => {
+                    hard_mismatch = true;
+                    reasons.push(format!("episode mismatch (E{got:02} vs E{want_episode:02})"));
+                }
+                None => reasons.push(format!("episode not in name (want E{want_episode:02})")),
+            }
+        }
+    }
+
+    // --- runtime -----------------------------------------------------------
+    if let (Some(want), Some(got)) = (target.runtime_secs, candidate.runtime_secs) {
+        let diff = (want - got).abs();
+        if diff <= 120 {
+            total += 0.08;
+            reasons.push("runtime matches".to_string());
+        } else if diff <= 300 {
+            total += 0.02;
+            reasons.push(format!("runtime close ({}s off)", diff));
+        } else if diff > 600 {
+            total -= 0.15;
+            reasons.push(format!("runtime mismatch ({}s off)", diff));
+        }
+    }
+
+    let score = total.clamp(0.0, 1.0);
+    let verdict = if hard_mismatch {
+        if score >= 0.5 { "review" } else { "reject" }
+    } else if score >= 0.8 {
+        "auto"
+    } else if score >= 0.55 {
+        "review"
+    } else {
+        "reject"
+    };
+
+    Match {
+        score,
+        verdict,
+        reasons,
+    }
+}
+
+/// Best-effort display name for an imported source: the magnet `dn` parameter,
+/// or the last path segment of a `.torrent` URL.
+pub fn name_from_source_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("magnet:?") {
+        for pair in rest.split('&') {
+            if let Some(value) = pair.strip_prefix("dn=") {
+                let value = value.replace('+', " ");
+                return percent_encoding::percent_decode_str(&value)
+                    .decode_utf8_lossy()
+                    .to_string();
+            }
+        }
+        return String::new();
+    }
+
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    percent_encoding::percent_decode_str(last)
+        .decode_utf8_lossy()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matrix_target() -> Target {
+        Target {
+            title: "The Matrix".to_string(),
+            year: Some(1999),
+            season: None,
+            episode: None,
+            runtime_secs: Some(8160),
+        }
+    }
+
+    #[test]
+    fn strong_movie_match_is_auto() {
+        let m = score(
+            &matrix_target(),
+            &Candidate {
+                name: "The.Matrix.1999.1080p.BluRay.x264-GROUP".to_string(),
+                year: Some(1999),
+                season: None,
+                episode: None,
+                runtime_secs: Some(8160),
+            },
+        );
+        assert_eq!(m.verdict, "auto", "{}", m.note());
+        assert!(m.score > 0.9);
+    }
+
+    #[test]
+    fn wrong_year_is_flagged() {
+        let m = score(
+            &matrix_target(),
+            &Candidate {
+                name: "The.Matrix.Reloaded.2003.1080p.BluRay".to_string(),
+                year: Some(2003),
+                season: None,
+                episode: None,
+                runtime_secs: None,
+            },
+        );
+        assert_ne!(m.verdict, "auto", "{}", m.note());
+        assert!(m.reasons.iter().any(|r| r.contains("year")));
+    }
+
+    #[test]
+    fn tv_episode_matches_inside_a_pack_name() {
+        let target = Target {
+            title: "Game of Thrones".to_string(),
+            year: Some(2011),
+            season: Some(1),
+            episode: Some(3),
+            runtime_secs: Some(3600),
+        };
+        let m = score(
+            &target,
+            &Candidate {
+                name: "Game.of.Thrones.S01E03.1080p.BluRay".to_string(),
+                year: Some(2011),
+                season: Some(1),
+                episode: Some(3),
+                runtime_secs: Some(3600),
+            },
+        );
+        assert_eq!(m.verdict, "auto", "{}", m.note());
+    }
+
+    #[test]
+    fn wrong_episode_is_never_auto() {
+        let target = Target {
+            title: "Game of Thrones".to_string(),
+            year: Some(2011),
+            season: Some(1),
+            episode: Some(3),
+            runtime_secs: None,
+        };
+        let m = score(
+            &target,
+            &Candidate {
+                name: "Game.of.Thrones.S01E07.1080p".to_string(),
+                year: Some(2011),
+                season: Some(1),
+                episode: Some(7),
+                runtime_secs: None,
+            },
+        );
+        assert_ne!(m.verdict, "auto", "{}", m.note());
+        assert!(m.reasons.iter().any(|r| r.contains("episode mismatch")));
+    }
+
+    #[test]
+    fn runtime_mismatch_lowers_an_otherwise_good_match() {
+        let m = score(
+            &matrix_target(),
+            &Candidate {
+                name: "The.Matrix.1999.1080p.BluRay".to_string(),
+                year: Some(1999),
+                season: None,
+                episode: None,
+                // 40 minutes, not the film's 136.
+                runtime_secs: Some(2400),
+            },
+        );
+        assert!(m.reasons.iter().any(|r| r.contains("runtime mismatch")), "{}", m.note());
+        assert!(m.score < 0.9, "{}", m.note());
+    }
+
+    #[test]
+    fn magnet_name_is_decoded() {
+        let name = name_from_source_url("magnet:?xt=urn:btih:abc&dn=The%20Matrix%201999");
+        assert_eq!(name, "The Matrix 1999");
+    }
+
+    #[test]
+    fn torrent_url_uses_last_segment() {
+        let name = name_from_source_url("https://example.test/files/Sintel.2010.torrent?x=1");
+        assert_eq!(name, "Sintel.2010.torrent");
+    }
+}
