@@ -34,7 +34,7 @@ const HTML_MIRRORS: &[(&str, &str)] = &[
 
 /// Public trackers baked into constructed magnets so peers can be found even
 /// when the swarm needs a tracker announce (librqbit also uses DHT/PEX).
-const TRACKERS: &[&str] = &[
+pub(crate) const TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",

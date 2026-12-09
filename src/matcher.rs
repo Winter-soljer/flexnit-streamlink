@@ -21,6 +21,18 @@ pub struct Target {
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub runtime_secs: Option<i64>,
+    /// User's preferred resolution ("720p", "1080p", ...). Small score
+    /// adjustment only — identity (title/year/episode) still decides verdicts.
+    pub preferred_quality: Option<String>,
+}
+
+/// Detect a resolution label in a release name, if one is present.
+pub fn quality_of(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    ["2160p", "1080p", "720p", "576p", "480p", "4k"]
+        .into_iter()
+        .find(|q| lower.contains(q))
+        .map(str::to_string)
 }
 
 /// What a release name (or an admin import) claims to be.
@@ -200,6 +212,27 @@ pub fn score(target: &Target, candidate: &Candidate) -> Match {
         }
     }
 
+    // --- resolution preference (tie-breaker, not identity) ------------------
+    if let Some(pref) = target
+        .preferred_quality
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let pref = pref.to_ascii_lowercase();
+        match quality_of(&candidate.name) {
+            Some(q) if q == pref => {
+                total += 0.02;
+                reasons.push(format!("quality {q} matches preference"));
+            }
+            Some(q) => {
+                total -= 0.02;
+                reasons.push(format!("quality {q} differs from preferred {pref}"));
+            }
+            None => {}
+        }
+    }
+
     let score = total.clamp(0.0, 1.0);
     let verdict = if hard_mismatch {
         if score >= 0.5 { "review" } else { "reject" }
@@ -251,6 +284,7 @@ mod tests {
             season: None,
             episode: None,
             runtime_secs: Some(8160),
+            preferred_quality: None,
         }
     }
 
@@ -294,6 +328,7 @@ mod tests {
             season: Some(1),
             episode: Some(3),
             runtime_secs: Some(3600),
+            preferred_quality: None,
         };
         let m = score(
             &target,
@@ -316,6 +351,7 @@ mod tests {
             season: Some(1),
             episode: Some(3),
             runtime_secs: None,
+            preferred_quality: None,
         };
         let m = score(
             &target,
@@ -346,6 +382,35 @@ mod tests {
         );
         assert!(m.reasons.iter().any(|r| r.contains("runtime mismatch")), "{}", m.note());
         assert!(m.score < 0.9, "{}", m.note());
+    }
+
+    #[test]
+    fn preferred_quality_breaks_ties_without_changing_identity() {
+        let mut target = matrix_target();
+        target.preferred_quality = Some("720p".into());
+        let cand = |name: &str| Candidate {
+            name: name.to_string(),
+            year: Some(1999),
+            season: None,
+            episode: None,
+            runtime_secs: None,
+        };
+        let m720 = score(&target, &cand("The.Matrix.1999.720p.BluRay"));
+        let m1080 = score(&target, &cand("The.Matrix.1999.1080p.BluRay"));
+        assert!(m720.score > m1080.score, "{} vs {}", m720.note(), m1080.note());
+        assert!(m720.reasons.iter().any(|r| r.contains("matches preference")));
+        assert!(m1080.reasons.iter().any(|r| r.contains("differs from preferred")));
+        // Identity verdicts are unaffected: both are still strong matches.
+        assert_eq!(m720.verdict, "auto");
+        assert_eq!(m1080.verdict, "auto");
+    }
+
+    #[test]
+    fn quality_is_detected_from_names() {
+        assert_eq!(quality_of("Film.2160p.UHD"), Some("2160p".into()));
+        assert_eq!(quality_of("Film 720p"), Some("720p".into()));
+        assert_eq!(quality_of("Film.4K.Remux"), Some("4k".into()));
+        assert_eq!(quality_of("Film 1999"), None);
     }
 
     #[test]

@@ -71,6 +71,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tmdb/{tmdb_id}", get(get_by_tmdb))
         .route("/api/tmdb/{tmdb_id}/sources", get(get_by_tmdb_sources))
         .route("/api/search", get(search_tmdb))
+        .route("/api/resolve", post(resolve_playback))
+        .route("/api/media/{key}/report", post(report_media))
         .route(
             "/api/admin/sources",
             get(admin_list_sources).post(admin_import_source),
@@ -144,6 +146,17 @@ pub enum AppError {
 impl AppError {
     fn internal(e: impl Into<anyhow::Error>) -> Self {
         AppError::Internal(e.into())
+    }
+
+    fn message(&self) -> String {
+        match self {
+            AppError::NotFound(m)
+            | AppError::BadRequest(m)
+            | AppError::Conflict(m)
+            | AppError::Upstream(m)
+            | AppError::Unavailable(m) => m.clone(),
+            AppError::Internal(e) => format!("{e:#}"),
+        }
     }
 }
 
@@ -419,23 +432,28 @@ async fn prepare_media(
     AxumPath(key): AxumPath<String>,
 ) -> Result<Json<PrepareResponse>, AppError> {
     let source = torrent_source(&st, &key)?;
+    Ok(Json(do_prepare(&st, &source).await?))
+}
 
+/// Shared by `prepare_media` and the auto-resolve flow.
+async fn do_prepare(st: &AppState, source: &Source) -> Result<PrepareResponse, AppError> {
+    let key = &source.media_key;
     let media = st
         .engine
-        .prepare(&source)
+        .prepare(source)
         .await
         .map_err(|e| AppError::Upstream(format!("{e:#}")))?;
 
     // Report playability as it will be when the player asks for bytes, not the
     // transient `initializing` snapshot immediately after the add.
-    let status = st.engine.wait_playable(&key).await;
+    let status = st.engine.wait_playable(key).await;
     let magnet = format!(
         "magnet:?xt=urn:btih:{}&dn={}",
         media.info_hash,
         percent_encoding::utf8_percent_encode(&media.file_name, percent_encoding::NON_ALPHANUMERIC)
     );
 
-    Ok(Json(PrepareResponse {
+    Ok(PrepareResponse {
         media_key: media.media_key.clone(),
         title: media.title.clone(),
         mime: media.mime.clone(),
@@ -450,7 +468,445 @@ async fn prepare_media(
             mime: media.mime.clone(),
         },
         engine_status: status,
-    }))
+    })
+}
+
+// ------------------------------------------------------------- auto-resolve
+//
+// The client-driven playback path: the desktop client searches the index
+// from its own (residential) IP — datacenter egress gets 403s from
+// Cloudflare — and hands candidates to the cloud engine. The engine runs
+// the matcher, auto-approves only strong matches with live seeders, and
+// prepares playback. Weak matches land in the pending queue; a user
+// "report mismatch" demotes an approved row back to pending. Human
+// approval is the exception path, not the gate.
+
+#[derive(Deserialize)]
+#[allow(dead_code)] // size_bytes kept for API completeness / future pinning
+struct ResolveCandidate {
+    name: String,
+    #[serde(default)]
+    infohash: Option<String>,
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<i64>,
+    #[serde(default)]
+    seeders: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ResolveRequest {
+    #[serde(default)]
+    tmdb_id: Option<i64>,
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    season: Option<i64>,
+    #[serde(default)]
+    episode: Option<i64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    year: Option<i64>,
+    #[serde(default)]
+    preferred_quality: Option<String>,
+    #[serde(default)]
+    candidates: Vec<ResolveCandidate>,
+}
+
+#[derive(Serialize)]
+struct ResolveResponse {
+    /// `existing` | `auto_approved` | `pending` | `none`
+    action: String,
+    media_key: Option<String>,
+    title: Option<String>,
+    quality: Option<String>,
+    seeders: Option<u32>,
+    match_score: Option<f32>,
+    match_verdict: Option<String>,
+    match_note: Option<String>,
+    prepare: Option<PrepareResponse>,
+}
+
+fn none_response() -> Json<ResolveResponse> {
+    Json(ResolveResponse {
+        action: "none".to_string(),
+        media_key: None,
+        title: None,
+        quality: None,
+        seeders: None,
+        match_score: None,
+        match_verdict: None,
+        match_note: None,
+        prepare: None,
+    })
+}
+
+fn valid_infohash(s: &str) -> bool {
+    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn candidate_infohash(c: &ResolveCandidate) -> Option<String> {
+    if let Some(h) = c
+        .infohash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| valid_infohash(h))
+    {
+        return Some(h.to_ascii_lowercase());
+    }
+    let url = c.source_url.as_deref()?;
+    let pos = url.to_ascii_lowercase().find("btih:")?;
+    let hash: String = url[pos + 5..].chars().take(40).collect();
+    valid_infohash(&hash).then(|| hash.to_ascii_lowercase())
+}
+
+fn candidate_source_url(c: &ResolveCandidate, infohash: &str) -> String {
+    if let Some(u) = c
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return u.to_string();
+    }
+    let mut magnet = format!(
+        "magnet:?xt=urn:btih:{}&dn={}",
+        infohash,
+        percent_encoding::utf8_percent_encode(&c.name, percent_encoding::NON_ALPHANUMERIC)
+    );
+    for tr in crate::tpb::TRACKERS {
+        magnet.push_str("&tr=");
+        magnet.push_str(
+            &percent_encoding::utf8_percent_encode(tr, percent_encoding::NON_ALPHANUMERIC)
+                .to_string(),
+        );
+    }
+    magnet
+}
+
+fn season_episode_matches(row: &Source, season: Option<i64>, episode: Option<i64>) -> bool {
+    if let Some(s) = season {
+        if row.season != Some(s) {
+            return false;
+        }
+    }
+    if let Some(e) = episode {
+        // A season-pack row (episode None) does not guarantee the requested
+        // file, so it does not count as an existing match for an episode.
+        return row.episode == Some(e);
+    }
+    true
+}
+
+async fn resolve_playback(
+    State(st): State<AppState>,
+    Json(body): Json<ResolveRequest>,
+) -> Result<Json<ResolveResponse>, AppError> {
+    let mut media_type = body
+        .media_type
+        .clone()
+        .unwrap_or_else(|| MEDIA_MOVIE.to_string());
+    let mut season = body.season;
+    let mut episode = body.episode;
+    let mut title = body.title.clone().unwrap_or_default().trim().to_string();
+    let mut year = body.year;
+    let mut runtime = None;
+    let pref = body
+        .preferred_quality
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_ascii_lowercase());
+
+    // 1) Already-approved row for this identity? Play it (preferred
+    //    resolution first, then catalog priority).
+    if let Some(id) = body.tmdb_id {
+        if let Ok(rows) = st.catalog.by_tmdb(id) {
+            let mut existing: Vec<Source> = rows
+                .into_iter()
+                .filter(|r| {
+                    r.is_approved()
+                        && r.is_torrent()
+                        && r.media_type == media_type
+                        && season_episode_matches(r, season, episode)
+                })
+                .collect();
+            existing.sort_by(|a, b| {
+                let rank = |q: &Option<String>| -> u8 {
+                    match (&pref, q) {
+                        (Some(p), Some(q)) if q.eq_ignore_ascii_case(p) => 1,
+                        _ => 0,
+                    }
+                };
+                rank(&b.quality)
+                    .cmp(&rank(&a.quality))
+                    .then(a.priority.cmp(&b.priority))
+            });
+            for row in existing {
+                if let Ok(prep) = do_prepare(&st, &row).await {
+                    return Ok(Json(ResolveResponse {
+                        action: "existing".to_string(),
+                        media_key: Some(row.media_key.clone()),
+                        title: Some(row.title.clone()),
+                        quality: row.quality.clone(),
+                        seeders: None,
+                        match_score: row.match_score.map(|s| s as f32),
+                        match_verdict: None,
+                        match_note: row.match_note.clone(),
+                        prepare: Some(prep),
+                    }));
+                }
+            }
+        }
+    }
+
+    // 2) Canonical identity from TMDB when available.
+    if let (Some(id), Some(tmdb)) = (body.tmdb_id, st.tmdb.as_ref()) {
+        if let Ok(meta) = tmdb.lookup(&media_type, id, season, episode).await {
+            title = meta.title;
+            year = meta.year.or(year);
+            runtime = meta.runtime_secs;
+            season = season.or(meta.season);
+            episode = episode.or(meta.episode);
+            media_type = meta.media_type;
+        }
+    }
+    if title.is_empty() {
+        return Err(AppError::BadRequest(
+            "title or tmdb_id (with TMDB configured) is required".to_string(),
+        ));
+    }
+    if body.candidates.is_empty() {
+        return Ok(none_response());
+    }
+
+    // 3) Score + rank client-supplied candidates.
+    let target = Target {
+        title: title.clone(),
+        year,
+        season,
+        episode,
+        runtime_secs: runtime,
+        preferred_quality: pref.clone(),
+    };
+    struct Ranked {
+        infohash: String,
+        source_url: String,
+        quality: Option<String>,
+        seeders: Option<u32>,
+        matched: matcher::Match,
+    }
+    let mut ranked: Vec<Ranked> = Vec::new();
+    for c in &body.candidates {
+        let Some(infohash) = candidate_infohash(c) else {
+            continue;
+        };
+        let matched = matcher::score(
+            &target,
+            &matcher::Candidate {
+                name: c.name.clone(),
+                year: None,
+                season: None,
+                episode: None,
+                runtime_secs: None,
+            },
+        );
+        ranked.push(Ranked {
+            quality: matcher::quality_of(&c.name),
+            source_url: candidate_source_url(c, &infohash),
+            infohash,
+            seeders: c.seeders,
+            matched,
+        });
+    }
+    ranked.sort_by(|a, b| {
+        let exact = |q: &Option<String>| -> u8 {
+            match (&pref, q) {
+                (Some(p), Some(q)) if q.eq_ignore_ascii_case(p) => 1,
+                _ => 0,
+            }
+        };
+        exact(&b.quality)
+            .cmp(&exact(&a.quality))
+            .then(b.matched.score.total_cmp(&a.matched.score))
+            .then(b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
+    });
+
+    // 4) Walk the ranking: first candidate whose derived key is free (or
+    //    already catalogued as the same torrent) wins.
+    for cand in ranked {
+        let auto_ok = cand.matched.verdict == "auto"
+            && cand.seeders.map(|s| s > 0).unwrap_or(false);
+        let now = now_secs();
+        let mut draft = Source {
+            media_key: String::new(),
+            tmdb_id: body.tmdb_id,
+            media_type: media_type.clone(),
+            season,
+            episode,
+            title: title.clone(),
+            year,
+            license: None,
+            kind: KIND_TORRENT.to_string(),
+            source_url: cand.source_url.clone(),
+            quality: cand.quality.clone(),
+            priority: 100,
+            status: if auto_ok {
+                STATUS_APPROVED.to_string()
+            } else {
+                STATUS_PENDING.to_string()
+            },
+            provenance: "auto-resolve".to_string(),
+            expected_infohash: Some(cand.infohash.clone()),
+            file_path_hint: None,
+            // Deliberately unset: expected_size is verified against the
+            // single selected file, and candidates only know torrent totals.
+            expected_size: None,
+            expected_runtime_secs: runtime,
+            mime_hint: None,
+            match_score: Some(cand.matched.score as f64),
+            match_note: Some(cand.matched.note()),
+            created_at: now,
+            updated_at: now,
+        };
+        let media_key = draft
+            .derive_key()
+            .unwrap_or_else(|| format!("torrent:{}", cand.infohash));
+        draft.media_key = media_key.clone();
+
+        if let Some(existing) = st.catalog.get(&media_key).map_err(AppError::internal)? {
+            let same = existing
+                .expected_infohash
+                .as_deref()
+                .map(|h| h.eq_ignore_ascii_case(&cand.infohash))
+                .unwrap_or(false)
+                || existing
+                    .source_url
+                    .to_ascii_lowercase()
+                    .contains(&cand.infohash);
+            if !same {
+                continue; // key taken by a different rip; try next candidate
+            }
+            if existing.is_approved() && existing.is_torrent() {
+                if let Ok(prep) = do_prepare(&st, &existing).await {
+                    return Ok(Json(ResolveResponse {
+                        action: "existing".to_string(),
+                        media_key: Some(media_key),
+                        title: Some(title.clone()),
+                        quality: cand.quality.clone(),
+                        seeders: cand.seeders,
+                        match_score: Some(cand.matched.score),
+                        match_verdict: Some(cand.matched.verdict.to_string()),
+                        match_note: Some(cand.matched.note()),
+                        prepare: Some(prep),
+                    }));
+                }
+                continue;
+            }
+            return Ok(Json(ResolveResponse {
+                action: "pending".to_string(),
+                media_key: Some(media_key),
+                title: Some(title.clone()),
+                quality: cand.quality.clone(),
+                seeders: cand.seeders,
+                match_score: Some(cand.matched.score),
+                match_verdict: Some(cand.matched.verdict.to_string()),
+                match_note: Some(cand.matched.note()),
+                prepare: None,
+            }));
+        }
+
+        st.catalog.upsert(&draft).map_err(AppError::internal)?;
+        if !auto_ok {
+            return Ok(Json(ResolveResponse {
+                action: "pending".to_string(),
+                media_key: Some(media_key),
+                title: Some(title.clone()),
+                quality: cand.quality.clone(),
+                seeders: cand.seeders,
+                match_score: Some(cand.matched.score),
+                match_verdict: Some(cand.matched.verdict.to_string()),
+                match_note: Some(cand.matched.note()),
+                prepare: None,
+            }));
+        }
+
+        match do_prepare(&st, &draft).await {
+            Ok(prep) => {
+                return Ok(Json(ResolveResponse {
+                    action: "auto_approved".to_string(),
+                    media_key: Some(media_key),
+                    title: Some(title.clone()),
+                    quality: cand.quality.clone(),
+                    seeders: cand.seeders,
+                    match_score: Some(cand.matched.score),
+                    match_verdict: Some(cand.matched.verdict.to_string()),
+                    match_note: Some(cand.matched.note()),
+                    prepare: Some(prep),
+                }));
+            }
+            Err(e) => {
+                // Verification failed at prepare: demote so it is never
+                // served, and surface it in the review queue.
+                let _ = st.catalog.set_status(&media_key, STATUS_PENDING);
+                return Ok(Json(ResolveResponse {
+                    action: "pending".to_string(),
+                    media_key: Some(media_key),
+                    title: Some(title.clone()),
+                    quality: cand.quality.clone(),
+                    seeders: cand.seeders,
+                    match_score: Some(cand.matched.score),
+                    match_verdict: Some(cand.matched.verdict.to_string()),
+                    match_note: Some(format!("{} | prepare failed: {}", cand.matched.note(), e.message())),
+                    prepare: None,
+                }));
+            }
+        }
+    }
+
+    Ok(none_response())
+}
+
+#[derive(Deserialize)]
+struct ReportRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// A user says this source is not what they asked for. Demote it to pending
+/// (out of playback) with the reason attached — the exception path that
+/// pulls a human in, via the review queue.
+async fn report_media(
+    State(st): State<AppState>,
+    AxumPath(key): AxumPath<String>,
+    Json(body): Json<ReportRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let mut source = st
+        .catalog
+        .get(&key)
+        .map_err(AppError::internal)?
+        .ok_or_else(|| AppError::NotFound(format!("unknown media key '{key}'")))?;
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("mismatch reported by client");
+    let note = format!("reported mismatch ({reason})");
+    source.match_note = Some(match source.match_note.take() {
+        Some(prev) if !prev.trim().is_empty() => format!("{note} | previously: {prev}"),
+        _ => note,
+    });
+    source.status = STATUS_PENDING.to_string();
+    source.updated_at = now_secs();
+    st.catalog.upsert(&source).map_err(AppError::internal)?;
+    Ok(Json(json!({
+        "media_key": key,
+        "status": STATUS_PENDING,
+        "reported": true,
+    })))
 }
 
 async fn remove_media(
@@ -1089,6 +1545,7 @@ async fn admin_candidates(
         season,
         episode,
         runtime_secs: runtime,
+        preferred_quality: None,
     };
 
     let mut views: Vec<CandidateView> = found
@@ -1201,6 +1658,7 @@ async fn enrich_with_tmdb(st: &AppState, source: &mut Source) {
                 season: source.season.or(meta.season),
                 episode: source.episode.or(meta.episode),
                 runtime_secs: meta.runtime_secs,
+                preferred_quality: None,
             };
             let candidate = matcher::Candidate {
                 name: candidate_name,
