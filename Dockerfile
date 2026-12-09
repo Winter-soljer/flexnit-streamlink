@@ -25,4 +25,4 @@ RUN mkdir -p /app/data
 WORKDIR /app
 
 # Secrets via host env (Render dashboard): FLEXNIT_API_KEY, FLEXNIT_TMDB_API_KEY
-CMD /bin/sh -c "exec flexnit-engine --bind 0.0.0.0 --port ${PORT:-7860} --data-dir /app/data --seed /app/catalog/seed.json"
+CMD /bin/sh -c "exec flexnit-engine --bind 0.0.0.0 --port ${PORT:-7860} --data-dir /app/data --seed /app/catalog/seed.json --metadata-timeout-secs 60"

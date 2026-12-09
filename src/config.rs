@@ -40,7 +40,7 @@ pub struct Config {
 
     /// Max seconds to resolve torrent metadata before prepare fails. A dead
     /// magnet is bounded by this instead of hanging.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, env = "FLEXNIT_METADATA_TIMEOUT_SECS", default_value_t = 15)]
     pub metadata_timeout_secs: u64,
 
     /// Max seconds the stream endpoint waits for a torrent to become playable

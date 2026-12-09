@@ -814,6 +814,25 @@ async fn resolve_playback(
                 }
                 continue;
             }
+            // Same torrent already catalogued as pending (e.g. an earlier
+            // auto-approve whose prepare timed out): retry prepare now and
+            // promote on success instead of being stuck pending forever.
+            if auto_ok {
+                if let Ok(prep) = do_prepare(&st, &existing).await {
+                    let _ = st.catalog.set_status(&media_key, STATUS_APPROVED);
+                    return Ok(Json(ResolveResponse {
+                        action: "auto_approved".to_string(),
+                        media_key: Some(media_key),
+                        title: Some(title.clone()),
+                        quality: cand.quality.clone(),
+                        seeders: cand.seeders,
+                        match_score: Some(cand.matched.score),
+                        match_verdict: Some(cand.matched.verdict.to_string()),
+                        match_note: Some(cand.matched.note()),
+                        prepare: Some(prep),
+                    }));
+                }
+            }
             return Ok(Json(ResolveResponse {
                 action: "pending".to_string(),
                 media_key: Some(media_key),
@@ -858,8 +877,15 @@ async fn resolve_playback(
             }
             Err(e) => {
                 // Verification failed at prepare: demote so it is never
-                // served, and surface it in the review queue.
-                let _ = st.catalog.set_status(&media_key, STATUS_PENDING);
+                // served, persist why, and surface it in the review queue.
+                draft.status = STATUS_PENDING.to_string();
+                draft.match_note = Some(format!(
+                    "{} | prepare failed: {}",
+                    cand.matched.note(),
+                    e.message()
+                ));
+                draft.updated_at = now_secs();
+                let _ = st.catalog.upsert(&draft);
                 return Ok(Json(ResolveResponse {
                     action: "pending".to_string(),
                     media_key: Some(media_key),
