@@ -60,6 +60,9 @@ pub struct Match {
     pub score: f32,
     /// `"auto"` (strong), `"review"` (uncertain), `"reject"` (clearly wrong).
     pub verdict: &'static str,
+    /// Identity disqualifier (title/year/season/episode contradiction). Such
+    /// candidates must never be auto-approved even when the score is high.
+    pub hard_mismatch: bool,
     pub reasons: Vec<String>,
 }
 
@@ -78,6 +81,14 @@ static YEAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:19|20)\d{2}").expect("valid year regex"));
 static EPISODE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3})$").expect("valid episode token regex")
+});
+/// Unambiguous TV-episode markers ("S02E05", "Season 3 Episode 1"). Used to
+/// stop a TV episode from matching a movie request whose title appears in the
+/// episode name (e.g. a "Wildwood or Bust" car-show episode for the movie
+/// "Wildwood").
+static TV_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:s\d{1,2}[\s._-]*e\d{1,3}|season[\s._-]*\d{1,2}[\s._-]*episode[\s._-]*\d{1,3})")
+        .expect("valid tv marker regex")
 });
 
 const STOPWORDS: [&str; 7] = ["the", "a", "an", "of", "and", "or", "to"];
@@ -204,6 +215,11 @@ pub fn score(target: &Target, candidate: &Candidate) -> Match {
                 None => reasons.push(format!("episode not in name (want E{want_episode:02})")),
             }
         }
+    } else if TV_MARKER.is_match(&candidate.name) {
+        // A movie request can never be satisfied by a TV episode, even when
+        // the movie title happens to appear in the episode name.
+        hard_mismatch = true;
+        reasons.push("TV episode name for a movie request".to_string());
     }
 
     // --- runtime -----------------------------------------------------------
@@ -256,6 +272,7 @@ pub fn score(target: &Target, candidate: &Candidate) -> Match {
     Match {
         score,
         verdict,
+        hard_mismatch,
         reasons,
     }
 }
@@ -311,6 +328,30 @@ mod tests {
         );
         assert_eq!(m.verdict, "auto", "{}", m.note());
         assert!(m.score > 0.9);
+    }
+
+    #[test]
+    fn tv_episode_never_matches_a_movie_request() {
+        let target = Target {
+            title: "Wildwood".to_string(),
+            year: Some(2026),
+            season: None,
+            episode: None,
+            runtime_secs: Some(7920),
+            preferred_quality: Some("720p".to_string()),
+        };
+        let m = score(
+            &target,
+            &Candidate {
+                name: "Shifting Gears with Aaron Kaufman S02E05 Wildwood or Bust 720p".to_string(),
+                year: None,
+                season: None,
+                episode: None,
+                runtime_secs: None,
+            },
+        );
+        assert!(m.hard_mismatch, "{}", m.note());
+        assert_ne!(m.verdict, "auto", "{}", m.note());
     }
 
     #[test]

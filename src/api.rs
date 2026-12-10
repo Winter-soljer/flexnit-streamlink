@@ -710,6 +710,14 @@ async fn resolve_playback(
         let Some(infohash) = candidate_infohash(c) else {
             continue;
         };
+        // ApiBay answers an empty search with one "No results returned" row
+        // carrying an all-zero infohash. It is not a torrent — skip it so it
+        // never becomes a catalog row or a prepared (dead) swarm.
+        if infohash.chars().all(|ch| ch == '0')
+            || c.name.trim().eq_ignore_ascii_case("no results returned")
+        {
+            continue;
+        }
         let matched = matcher::score(
             &target,
             &matcher::Candidate {
@@ -746,7 +754,13 @@ async fn resolve_playback(
     // 4) Walk the ranking: first candidate whose derived key is free (or
     //    already catalogued as the same torrent) wins.
     for cand in ranked {
-        let auto_ok = cand.matched.verdict == "auto"
+        // No pre-approval gate for plausible matches: auto-approve anything
+        // without a hard identity contradiction (wrong year/season/episode,
+        // a TV episode for a movie, an unrelated title) as long as the
+        // candidate has live seeders. Human review is exception-only: a user
+        // reports a mismatch and the row is demoted.
+        let auto_ok = !cand.matched.hard_mismatch
+            && cand.matched.score >= 0.55
             && cand.seeders.map(|s| s > 0).unwrap_or(false);
         let now = now_secs();
         let mut draft = Source {
