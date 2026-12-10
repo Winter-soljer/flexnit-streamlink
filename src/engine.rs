@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use librqbit::{
     api::TorrentIdOrHash, AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig,
-    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    ListOnlyResponse, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, RwLock};
@@ -262,10 +262,10 @@ impl Engine {
         Ok(media)
     }
 
-    async fn resolve_metadata(&self, row: &Source) -> Result<librqbit::ListOnlyResponse> {
+    async fn resolve_metadata(&self, row: &Source) -> Result<ListOnlyResponse> {
         let url = row.source_url.clone();
 
-        for attempt in 0..2 {
+        for _attempt in 0..3 {
             let resp = tokio::time::timeout(
                 self.metadata_timeout,
                 self.session.add_torrent(
@@ -276,25 +276,55 @@ impl Engine {
                     }),
                 ),
             )
-            .await
-            .with_context(|| format!("timed out resolving {}", row.media_key))??;
+            .await;
 
             match resp {
-                AddTorrentResponse::ListOnly(list) => return Ok(list),
-                AddTorrentResponse::AlreadyManaged(id, _) if attempt == 0 => {
-                    // Stale session entry from a previous run: forget it (keep
-                    // files) and resolve again so we control file selection.
-                    let _ = self.session.delete(TorrentIdOrHash::Id(id), false).await;
+                Ok(Ok(AddTorrentResponse::ListOnly(list))) => return Ok(list),
+                Ok(Ok(AddTorrentResponse::AlreadyManaged(_, handle))) => {
+                    // A previous attempt timed out while rqbit kept the torrent
+                    // in the session and kept announcing/pulling metadata from
+                    // the swarm. Keep waiting on that same torrent: deleting it
+                    // would throw away every collected peer and restart DHT
+                    // discovery from zero on each call.
+                    let meta = tokio::time::timeout(self.metadata_timeout, async {
+                        loop {
+                            if let Ok(m) = handle.with_metadata(Arc::clone) {
+                                return m;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    })
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "timed out waiting for existing metadata for {}",
+                            row.media_key
+                        )
+                    })?;
+
+                    return Ok(ListOnlyResponse {
+                        info_hash: handle.info_hash(),
+                        info: meta.info.clone(),
+                        only_files: None,
+                        output_folder: PathBuf::new(),
+                        seen_peers: Vec::new(),
+                        torrent_bytes: meta.torrent_bytes.clone(),
+                    });
                 }
-                other => bail!(
+                Ok(Ok(other)) => bail!(
                     "expected list_only for {}, got {}",
                     row.media_key,
                     response_name(&other)
                 ),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => continue,
             }
         }
 
-        bail!("could not resolve metadata for {}", row.media_key)
+        bail!(
+            "could not resolve metadata for {} (torrent kept in session; a retry continues discovery)",
+            row.media_key
+        )
     }
 
     async fn wait_for_metadata(
