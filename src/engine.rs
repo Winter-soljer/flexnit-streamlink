@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -31,6 +34,45 @@ pub struct ActiveMedia {
     pub info_hash: String,
     pub mime: String,
     pub title: String,
+    /// Response bodies currently reading this torrent. Nothing is evicted
+    /// while this is non-zero.
+    readers: AtomicUsize,
+    /// Unix millis of the last reader attach/detach. The idle reaper deletes
+    /// the torrent (and its files) once this is older than the idle TTL.
+    last_activity_ms: AtomicU64,
+}
+
+impl ActiveMedia {
+    fn touch(&self) {
+        self.last_activity_ms
+            .store(now_millis(), Ordering::Relaxed);
+    }
+
+    pub fn readers(&self) -> usize {
+        self.readers.load(Ordering::Acquire)
+    }
+}
+
+/// Keeps an entry pinned while a response body is alive. Dropping it — on
+/// completion, abort, or client disconnect — starts the idle clock.
+pub struct ReaderGuard {
+    media: Arc<ActiveMedia>,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        self.media.readers.fetch_sub(1, Ordering::AcqRel);
+        self.media.touch();
+    }
+}
+
+/// How `remove`/`release` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Removed,
+    /// Still being read by this many response bodies.
+    Busy(usize),
+    Missing,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +154,24 @@ impl Engine {
         self.active.read().await.get(media_key).cloned()
     }
 
+    /// Pin an entry for the lifetime of a response body.
+    pub async fn acquire_reader(
+        &self,
+        media_key: &str,
+    ) -> Option<(Arc<ActiveMedia>, ReaderGuard)> {
+        // Held under the read lock so a concurrent reaper (write lock) either
+        // sees this reader or removes the entry before we attach.
+        let media = self.active.read().await.get(media_key).cloned()?;
+        media.readers.fetch_add(1, Ordering::AcqRel);
+        media.touch();
+        Some((media.clone(), ReaderGuard { media }))
+    }
+
+    /// Total response bodies currently reading torrents.
+    pub async fn reader_count(&self) -> usize {
+        self.active.read().await.values().map(|m| m.readers()).sum()
+    }
+
     /// Bytes currently held on disk by the cache.
     pub fn cache_bytes(&self) -> u64 {
         dir_size(&self.data_dir).unwrap_or(0)
@@ -128,6 +188,7 @@ impl Engine {
     /// swarm only carries the bytes we actually stream.
     pub async fn prepare(&self, row: &Source) -> Result<Arc<ActiveMedia>> {
         if let Some(existing) = self.get(&row.media_key).await {
+            existing.touch();
             return Ok(existing);
         }
 
@@ -142,6 +203,7 @@ impl Engine {
             key_lock.lock_owned().await
         };
         if let Some(existing) = self.get(&row.media_key).await {
+            existing.touch();
             return Ok(existing);
         }
 
@@ -252,6 +314,8 @@ impl Engine {
             info_hash,
             mime,
             title: row.title.clone(),
+            readers: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(now_millis()),
         });
 
         self.active
@@ -399,17 +463,69 @@ impl Engine {
         }
     }
 
-    /// Remove a torrent from the session and delete its files.
-    pub async fn remove(&self, media_key: &str) -> Result<bool> {
-        let media = self.active.write().await.remove(media_key);
-        let Some(media) = media else {
-            return Ok(false);
+    /// Remove a torrent immediately, unless a response body is still reading
+    /// it. Used by `DELETE /api/media/{key}` and the client's completion hint.
+    pub async fn remove(&self, media_key: &str) -> Result<RemoveOutcome> {
+        let media = {
+            let mut active = self.active.write().await;
+            match active.get(media_key) {
+                Some(m) if m.readers() > 0 => return Ok(RemoveOutcome::Busy(m.readers())),
+                Some(_) => active.remove(media_key).expect("presence checked above"),
+                None => return Ok(RemoveOutcome::Missing),
+            }
         };
+        self.delete_torrent(media.torrent_id).await?;
+        Ok(RemoveOutcome::Removed)
+    }
+
+    /// Same as [`remove`], phrased for the client's "download finished" hint.
+    pub async fn release(&self, media_key: &str) -> Result<RemoveOutcome> {
+        self.remove(media_key).await
+    }
+
+    /// Delete entries nobody has read for `ttl`. The entries are detached from
+    /// the map first, so a new reader gets a clean "prepare again" instead of
+    /// racing a torrent that is about to be deleted.
+    pub async fn reap_idle(&self, ttl: Duration) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let cutoff = now_millis().saturating_sub(ttl.as_millis() as u64);
+        let mut released: Vec<(String, usize)> = Vec::new();
+        {
+            let mut active = self.active.write().await;
+            let stale: Vec<String> = active
+                .iter()
+                .filter(|(_, m)| {
+                    m.readers() == 0 && m.last_activity_ms.load(Ordering::Relaxed) <= cutoff
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in stale {
+                if let Some(media) = active.remove(&key) {
+                    released.push((key, media.torrent_id));
+                }
+            }
+        }
+
+        for (key, torrent_id) in &released {
+            // A response body may have just dropped; give its file handle a
+            // moment to close (Windows refuses to delete open files).
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match self.delete_torrent(*torrent_id).await {
+                Ok(()) => info!(media_key = %key, "idle media released"),
+                Err(e) => warn!(media_key = %key, error = %e, "idle release failed"),
+            }
+        }
+        released.len()
+    }
+
+    async fn delete_torrent(&self, torrent_id: usize) -> Result<()> {
         self.session
-            .delete(TorrentIdOrHash::Id(media.torrent_id), true)
+            .delete(TorrentIdOrHash::Id(torrent_id), true)
             .await
             .context("deleting torrent")?;
-        Ok(true)
+        Ok(())
     }
 
     /// Drop least-recently-used torrents until the cache is back under the cap.
@@ -497,6 +613,14 @@ fn mime_from_extension(path: &Path) -> Option<&'static str> {
         "ts" => Some("video/mp2t"),
         _ => None,
     }
+}
+
+/// Unix millis, used for the idle clock.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn dir_size(path: &Path) -> std::io::Result<u64> {

@@ -28,7 +28,7 @@ use tracing::warn;
 use crate::{
     catalog::{now_secs, Catalog, Source, KIND_EMBED, KIND_TORRENT, MEDIA_MOVIE, STATUS_APPROVED,
         STATUS_PENDING, STATUS_REJECTED},
-    engine::{Engine, MediaStatus},
+    engine::{Engine, MediaStatus, RemoveOutcome},
     matcher::{self, Target},
     resolver::{Resolver, SearchQuery},
     stream::{parse_range, ByteRange},
@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{key}/prepare", post(prepare_media))
         .route("/api/media/{key}/stream", get(stream_media))
         .route("/api/media/{key}/download", get(download_media))
+        .route("/api/media/{key}/release", post(release_media))
         .route("/api/tmdb/{tmdb_id}", get(get_by_tmdb))
         .route("/api/tmdb/{tmdb_id}/sources", get(get_by_tmdb_sources))
         .route("/api/search", get(search_tmdb))
@@ -285,6 +286,7 @@ async fn stats(State(st): State<AppState>) -> Json<serde_json::Value> {
         "streams_started": streams,
         "range_requests": st.metrics.range_requests.load(Ordering::Relaxed),
         "active_media": st.engine.active_keys().await.len(),
+        "active_readers": st.engine.reader_count().await,
         "cache_bytes": st.engine.cache_bytes(),
         "cache_bytes_human": human_bytes(st.engine.cache_bytes()),
     }))
@@ -962,11 +964,30 @@ async fn remove_media(
     State(st): State<AppState>,
     AxumPath(key): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let removed = st.engine.remove(&key).await.map_err(AppError::internal)?;
-    if !removed {
-        return Err(AppError::NotFound(format!("'{key}' is not active")));
+    match st.engine.remove(&key).await.map_err(AppError::internal)? {
+        RemoveOutcome::Removed => Ok(Json(json!({ "removed": key }))),
+        RemoveOutcome::Busy(readers) => Err(AppError::Conflict(format!(
+            "'{key}' is being streamed by {readers} active reader(s)"
+        ))),
+        RemoveOutcome::Missing => Err(AppError::NotFound(format!("'{key}' is not active"))),
     }
-    Ok(Json(json!({ "removed": key })))
+}
+
+/// Client hint: "I finished (or abandoned) my download; free your copy."
+/// Idempotent and safe on a shared engine: an entry still being read by
+/// another client returns `busy` and stays alive.
+async fn release_media(
+    State(st): State<AppState>,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let outcome = st.engine.release(&key).await.map_err(AppError::internal)?;
+    Ok(Json(match outcome {
+        RemoveOutcome::Removed => json!({ "removed": true, "media_key": key }),
+        RemoveOutcome::Busy(readers) => {
+            json!({ "removed": false, "reason": "busy", "readers": readers })
+        }
+        RemoveOutcome::Missing => json!({ "removed": false, "reason": "not_active" }),
+    }))
 }
 
 async fn stream_media(
@@ -974,7 +995,7 @@ async fn stream_media(
     AxumPath(key): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let media = st.engine.get(&key).await.ok_or_else(|| {
+    let (media, guard) = st.engine.acquire_reader(&key).await.ok_or_else(|| {
         AppError::NotFound(format!(
             "'{key}' is not prepared; POST /api/media/{key}/prepare first"
         ))
@@ -994,7 +1015,7 @@ async fn stream_media(
         )));
     }
 
-    serve_file(&st, &media, headers, false).await
+    serve_file(&st, &media, guard, headers, false).await
 }
 
 /// `download` is the same range-capable bytes with an attachment disposition.
@@ -1013,9 +1034,9 @@ async fn download_media(
             .map_err(|e| AppError::Upstream(format!("{e:#}")))?;
     }
 
-    let media = st
+    let (media, guard) = st
         .engine
-        .get(&key)
+        .acquire_reader(&key)
         .await
         .ok_or_else(|| AppError::Internal(anyhow!("'{key}' vanished after prepare")))?;
     let media_status = st
@@ -1030,12 +1051,13 @@ async fn download_media(
         )));
     }
 
-    serve_file(&st, &media, headers, true).await
+    serve_file(&st, &media, guard, headers, true).await
 }
 
 async fn serve_file(
     st: &AppState,
     media: &Arc<crate::engine::ActiveMedia>,
+    guard: crate::engine::ReaderGuard,
     headers: HeaderMap,
     attachment: bool,
 ) -> Result<Response, AppError> {
@@ -1098,6 +1120,17 @@ async fn serve_file(
     // retry instead of buffering indefinitely.
     let counted = with_stall_timeout(counted, st.stall_timeout);
 
+    // Pin the media for exactly as long as the body exists (including a client
+    // abort). Tuple fields drop in order, so the byte stream closes before the
+    // reader guard lets the idle reaper delete the files.
+    let guarded = futures::stream::unfold(
+        (Box::pin(counted), guard),
+        |(mut inner, guard)| async move {
+            let item = inner.next().await;
+            item.map(|item| (item, (inner, guard)))
+        },
+    );
+
     let mut resp = HeaderMap::new();
     resp.insert(
         header::CONTENT_TYPE,
@@ -1119,7 +1152,7 @@ async fn serve_file(
         }
     }
 
-    Ok((status, resp, Body::from_stream(counted)).into_response())
+    Ok((status, resp, Body::from_stream(guarded)).into_response())
 }
 
 fn content_disposition(name: &str) -> String {

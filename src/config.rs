@@ -52,6 +52,15 @@ pub struct Config {
     #[arg(long, default_value_t = 15)]
     pub stall_timeout_secs: u64,
 
+    /// Seconds a prepared title may sit with no active reader before the
+    /// engine deletes its torrent and files. 0 disables idle release.
+    #[arg(long, env = "FLEXNIT_IDLE_TTL_SECS", default_value_t = 120)]
+    pub idle_ttl_secs: u64,
+
+    /// How often the idle reaper runs, in seconds.
+    #[arg(long, env = "FLEXNIT_REAP_INTERVAL_SECS", default_value_t = 30)]
+    pub reap_interval_secs: u64,
+
     /// TMDB API key (v3 key or v4 bearer token). Unset = metadata lookup
     /// disabled; playback and the catalog still work.
     #[arg(long, env = "FLEXNIT_TMDB_API_KEY")]

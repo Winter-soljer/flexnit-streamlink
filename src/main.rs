@@ -57,17 +57,41 @@ async fn main() -> Result<()> {
         "source resolver"
     );
 
-    let engine = Engine::new(
-        &cfg.data_dir.join("downloads"),
-        cfg.cache_cap_bytes(),
-        cfg.no_dht,
-        Duration::from_secs(cfg.metadata_timeout_secs),
-        Duration::from_secs(cfg.availability_timeout_secs),
-    )
-    .await?;
+    let engine = Arc::new(
+        Engine::new(
+            &cfg.data_dir.join("downloads"),
+            cfg.cache_cap_bytes(),
+            cfg.no_dht,
+            Duration::from_secs(cfg.metadata_timeout_secs),
+            Duration::from_secs(cfg.availability_timeout_secs),
+        )
+        .await?,
+    );
+
+    // Idle reaper: free torrents and files nobody has read for the TTL. The
+    // client's explicit release covers completed downloads; this catches
+    // closed players and abandoned transfers.
+    let idle_ttl = Duration::from_secs(cfg.idle_ttl_secs);
+    if idle_ttl.is_zero() {
+        info!("idle media release disabled");
+    } else {
+        let reaper = Arc::clone(&engine);
+        let interval = Duration::from_secs(cfg.reap_interval_secs.max(5));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let removed = reaper.reap_idle(idle_ttl).await;
+                if removed > 0 {
+                    info!(count = removed, "idle media reaped");
+                }
+            }
+        });
+    }
 
     let state = AppState {
-        engine: Arc::new(engine),
+        engine,
         catalog,
         tmdb,
         resolver,
